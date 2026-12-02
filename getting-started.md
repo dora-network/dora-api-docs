@@ -37,6 +37,7 @@
       - [The Global Account cash reserve](#the-global-account-cash-reserve)
       - [Maximum leverage](#maximum-leverage)
         - [Example: Setting leverage on an order](#example-setting-leverage-on-an-order)
+        - [When the leverage limit drops to 1x with a position still open](#when-the-leverage-limit-drops-to-1x-with-a-position-still-open)
     - [Leverage operations](#leverage-operations)
       - [Virtual borrowing](#virtual-borrowing)
       - [Borrowing and repaying](#borrowing-and-repaying)
@@ -565,10 +566,11 @@ In addition to the usual badly formed request errors, some of the common reasons
 - Leverage order is placed using `from_global_position` = `true` (leverage is only allowed in an isolated position account)
 - Quantity on the order has more decimal places than the asset precision.
 - Order price for limit orders has more decimal places than the asset precision.
-- The requested leverage exceeds the leverage limit for the isolated position account.
-  The leverage limit is set when the position is first created. To set a different
-  leverage limit, the position must be closed, then opened with a new max leverage
-  limit that does not exceed the maximum allowed limit for the asset. See [below](#maximum-leverage)
+- The requested leverage exceeds the leverage limit for the isolated position account
+  (`effective leverage ... exceeds position leverage limit ...`). The limit is only raised by an accepted
+  order that borrows, and it falls back to 1x when nothing is borrowed and no resting leveraged order is pending on that leg.
+  Cancel your resting orders and sell any long first, then open the new position. See
+  [below](#when-the-leverage-limit-drops-to-1x-with-a-position-still-open)
 - The requested leverage exceeds the maximum allowed leverage for the asset. See [below](#maximum-leverage)
 - The user does not have enough balance to place the order.
 - The Global Account's available USD is below the minimum cash reserve, or the order would push it below the
@@ -825,23 +827,29 @@ and lower values represent higher leverage. For example, an `inverse_leverage` o
 > - 3x leverage = $1/3 = 0.3333$
 > - 4x leverage = $1/4 = 0.25$
 
-Once you have created a levered position in an isolated account, you cannot adjust the leverage for that position higher,
-it will remain at the level set when the position was created. It is however possible to place additional leveraged orders
+Once you have borrowed in an isolated account, you cannot raise the leverage above the leverage limit that the first
+borrowing order set. The limit stays at that level for as long as anything is borrowed or a resting leveraged order is
+waiting to borrow on that leg. It is however possible to place additional leveraged orders
 using a lower leverage level, as long as there are enough funds in the isolated account to cover the order size.
 The lower leverage level set on the order will be used to calculate the required USD amount to cover the order size and affect
 how much you need to borrow from the leverage module.
 
-To change the leverage limit, you must close the existing position and create a new position in the isolated account.
-By closing the position, the leverage for the isolated account is reset, allowing you to create a new position with
-a different leverage level.
+> Note: the limit can also fall back to 1x while you still hold a position, when nothing is borrowed and no resting
+> leveraged order is pending on that leg. See
+> [When the leverage limit drops to 1x with a position still open](#when-the-leverage-limit-drops-to-1x-with-a-position-still-open).
 
-A position only counts as closed once every debt on the isolated account has been repaid. An account left with
+To change the leverage limit, repay everything borrowed on that leg and cancel the resting leveraged orders that would
+borrow. The limit then resets to 1x, and the next order that borrows sets a new limit. Closing the position does this.
+
+A leg's limit only resets once every debt on it has been repaid. An account left with
 borrowed USD after its bond position is gone keeps its original leverage limit â€” see the note on
 [outstanding USD debt](#accounts) under Accounts above.
 
-> Note: The leverage constraint set when a levered position is created is independent of the maximum leverage available for the asset.
+> Note: The leverage constraint set by the first borrowing order is independent of the maximum leverage available for the asset.
 > In DORA, this constraint is termed as the `leverage limit`. The leverage limit cannot be more than the maximum leverage available for the asset,
-> and the leverage limit cannot be changed after the position is created. The leverage limit is reset once the position is closed.
+> and the leverage limit cannot be raised while that leg has borrowed or pending-borrow balances. It is reset to 1x once both are zero,
+> which can happen while you still hold a position. See
+> [When the leverage limit drops to 1x with a position still open](#when-the-leverage-limit-drops-to-1x-with-a-position-still-open).
 
 ##### Example: Setting leverage on an order
 
@@ -859,6 +867,65 @@ borrowed USD after its bond position is gone keeps its original leverage limit â
 11. The order is placed using the existing isolated position with 3x leverage.
 12. As long as the available funds remaining in your isolated position account for BOND2/USD is sufficient to cover your leveraged order, ou now have a position in
     BOND2/USD with 3x leverage in your isolated account.
+
+##### When the leverage limit drops to 1x with a position still open
+
+An isolated account tracks a leverage limit separately for each of its two legs: the bond leg, which leveraged sells
+(shorts) are checked against, and the USD leg, which leveraged buys (longs funded by borrowed USD) are checked
+against. A leg's limit rises when an accepted order borrows on that leg at a higher leverage. It falls back to 1x
+whenever that leg has nothing borrowed and no resting leveraged order that would borrow (its *impending borrow*).
+For the bond leg that means borrowed bonds and resting leveraged sells. For the USD leg it means borrowed USD and
+resting leveraged buys. This is expected behaviour, and it can catch market makers who keep resting leveraged orders
+on both sides of the book.
+
+The rest of this section uses the bond leg, which is what a short exercises. The USD leg follows the same rules for
+leveraged longs.
+
+A leveraged sell is checked against the limit only for the part that has to be borrowed. A sell that is covered by
+bonds you already hold needs no borrow, so it is never checked against the limit and never raises it. The limit is
+also not checked when the position is a fresh short: the account has nothing borrowed, no bonds locked by resting
+sells and no impending borrow. Resting sells that lock a long you hold therefore turn this exception off.
+
+###### Example: a bot that sends every order at 5x
+
+1. The bot is short 897 bonds at 5x (limit 5x) and has one resting 5x sell for 449 bonds, priced far from the market.
+   That sell is an impending borrow, so the limit stays at 5x.
+2. Resting 5x buys fill and repay the whole short. They buy 1,346 bonds in total, so the account now holds a long of
+   about 449 bonds. The resting sell is still on the book, so the limit is still 5x.
+3. The bot cancels that sell. Nothing is borrowed and no impending borrow remains, so the limit drops to 1x. The
+   bot still holds the long of 449 bonds.
+4. The bot keeps placing 5x sells. Each sell the long covers is accepted and is never checked against the limit, so
+   the limit stays at 1x. Each resting sell locks part of the long.
+5. A 5x sell larger than the long must borrow the difference. The long is locked by resting sells, so the fresh-short
+   exception does not apply and the order is checked against 1x. It is refused with:
+
+   `effective leverage 4.29x exceeds position leverage limit 1.00x. To increase the limit, close all positions first`
+
+   The message suggests closing all positions, but cancelling the resting sells and selling the long is enough.
+
+   The same cause can produce `short order would result in effective leverage 28.57x ... which exceeds requested leverage 5x`
+   and, on buys, `insufficient quote available balance in the position to cover the order`.
+6. Every later 5x sell that borrows is refused the same way, so the limit can never rise, until the account is
+   flat again.
+
+###### How to resolve it
+
+You do not need to close the whole position through the API. Get back to a flat bond leg, then open the short:
+
+1. Cancel your resting sells on the order book (`DELETE /v1/orders/{order_id}`, or `DELETE /v1/orders` to cancel all your open orders).
+   This releases the locked bonds and removes the impending borrow.
+2. Sell the long you hold, or close the position with `POST /v2/accounts/close`.
+3. Send the next leveraged sell. It is now a fresh short, so it is accepted at your requested leverage and the limit
+   rises to match.
+
+###### How to avoid it
+
+- Cancel resting leveraged sells before you send a buy that repays or flips a short. If you cancel them afterwards,
+  you are left with a long and a 1x limit.
+- Avoid a single order that crosses zero. Close first, then open the new position.
+- When you receive `exceeds position leverage limit`, do not retry the same order. Cancel your resting orders and
+  check your position with `GET /v2/ledger/accounts/self`. The leverage limit itself is not returned by the API.
+- To reduce or close a position, send the order with `inverse_leverage: 1`.
 
 ### Leverage operations
 

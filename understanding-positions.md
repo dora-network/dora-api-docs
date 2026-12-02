@@ -153,6 +153,43 @@ the repayment. The response returns `position_id`, `asset_id`, `repaid`, and `tr
 The request is rejected (409) when the account is not an isolated account, when the bond leg still has any
 available, locked, or borrowed balance, or when either USD `available` or USD `borrowed` is zero.
 
+## Leverage limit, resting orders and open positions
+
+An isolated account tracks a leverage limit separately for each leg of a bond position. Leveraged sells (shorts) are
+checked against the bond leg's limit. Leveraged buys (longs funded by borrowed USD) are checked against the USD leg's
+limit. A leg's limit rises when an accepted order borrows on that leg at a higher leverage. It falls back to 1x
+whenever that leg has nothing borrowed and no resting leveraged order waiting to borrow (the leg's
+`impending_borrows`). Because the position and the limit are tracked separately, an account can hold a position while
+a limit is 1x. This is expected, and it matters to anyone who keeps resting leveraged orders on both sides of the book.
+
+The table and example below describe the bond leg. The USD leg follows the same rules, with borrowed USD and resting
+leveraged buys in place of borrowed bonds and resting leveraged sells.
+
+| Bond leg state | Effect on the limit |
+| --- | --- |
+| Nothing borrowed and `impending_borrows` is 0 | The limit is 1x |
+| A leveraged sell is accepted that borrows | The limit rises to that order's leverage |
+| A sell is covered by bonds you hold | No borrow, so the limit is unchanged |
+| Nothing borrowed, no bonds locked, `impending_borrows` is 0 | A fresh short is accepted at any leverage up to the asset maximum |
+| A long is locked by resting sells and the limit is 1x | A sell that must borrow is checked against 1x and refused |
+
+A long that is locked by resting sells is the usual way an account ends up stuck. The bonds you hold are reserved
+by your open sell orders, so the `locked` balance is above zero. A new leveraged short is no longer treated as a fresh
+short, and it is checked against the 1x limit. Every such order is then refused, so the limit cannot rise again until the
+account is flat.
+
+To check the state, call `GET /v2/ledger/accounts/self` and read the isolated account's bond entry:
+
+- `available` and `locked` show how much of the long is held or reserved by resting sells.
+- `borrowed` is the short (on the USD entry, the borrowed USD).
+- `impending_borrows` is what resting leveraged orders on that leg are waiting to borrow (where your account feed reports it, such as the multiplexed WebSocket account stream).
+
+The leverage limit itself is not returned by the API. If `borrowed` and `impending_borrows` are both 0 on a leg, treat that leg's limit as 1x.
+
+To recover, cancel your resting sells, sell the long (or call `POST /v2/accounts/close`), and then send the leveraged sell.
+The full scenario, with the error messages you will see, is in
+[Getting started](./getting-started.md#when-the-leverage-limit-drops-to-1x-with-a-position-still-open).
+
 ## Calculating open positions
 
 An **open position** on a bond asset is a non-zero `available` balance (a long position, in either the global account or an isolated account) or a non-zero `borrowed` balance (a short position, in an isolated account only — the global account cannot be borrowed against). Iterate through the accounts returned by the snapshot, look at each per-asset entry, and aggregate the bond-asset `available` (across global + all isolated accounts) and bond-asset `borrowed` (across isolated accounts only) by asset. Quote-asset entries (e.g. USD, USDC) are funding balances, not positions.
